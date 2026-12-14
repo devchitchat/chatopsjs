@@ -518,6 +518,39 @@ Capability flags are operationally safer than implicit provider branching. They 
 
 Side-effecting commands should not reinvent confirmation flows ad hoc. The runtime should enforce them consistently.
 
+How confirmations behave:
+
+- **One pending confirmation per actor and channel, and it expires.** Any new input that isn't `yes` or `no` replaces it, so a later "yes" can't run a command the person has moved on from. Pending confirmations expire after `confirmationTtlMs` (default 5 minutes) and are kept in `storage` under `confirmation:<actor>:<channel>`.
+- **"yes" with nothing pending** answers `Nothing to confirm.` (`nothing_to_confirm`), not an unknown-command error.
+- **Specific questions.** `confirm.message` can be a function of the arguments, e.g. `({ args }) => 'Cancel ' + args.order + '? (yes/no)'`.
+- **Check before asking.** `confirm.prepare({ args, envelope, robot, storage })` runs before the question. Return `{ response }` to answer right away when the action isn't possible (`precondition_failed`, nothing is left pending), or `{ message, state }` to ask a specific question and hand `state` to the handler as `ctx.state.prepared`. The handler should still check again, since things can change between the question and the "yes".
+
+```js
+new Command({
+  id: 'refunds.issue',
+  args: { order: { type: 'string', required: true }, amount: { type: 'number', min: 0.01, max: 35 } },
+  confirm: {
+    mode: 'required',
+    prepare: async ({ args }) => (await canRefund(args.order, args.amount))
+      ? { message: `Refund $${args.amount} on ${args.order}? (yes/no)` }
+      : { response: { text: `${args.order} has nothing left to refund.` } }
+  },
+  handler: async ctx => { /* re-check, then refund */ }
+})
+```
+
+### Commands proposed for a person
+
+When something other than the person turns their words into a command, such as a language model reading chat, set `envelope.proposedBy` (for example `'model'`).
+
+- A proposer can never confirm. A `yes` or `no` envelope with `proposedBy` set is refused (`confirmation_not_allowed`); only the person's own reply counts.
+- `confirm.mode: 'proposed'` asks for confirmation only when the command was proposed, so commands a person types directly still run immediately.
+- Lifecycle logs (`command.started`, `command.completed`, `command.denied`, `confirmation.requested`) include `actorId`, `channelId`, `proposedBy` and the validated `args`.
+
+### Argument validation
+
+Argument schemas support `type: 'string'` and `type: 'number'` (numbers are converted, with optional `min` and `max`), plus `enum` and `pattern` for any type. Error codes: `required`, `invalid_type`, `too_small`, `too_large`, `not_allowed`, `invalid_format`.
+
 ### Ephemeral state plus durable storage
 
 Per-invocation state is useful for middleware composition, but long-lived workflow state needs a pluggable store. Treating them separately keeps handlers easier to reason about.
