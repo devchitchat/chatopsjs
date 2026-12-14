@@ -29,19 +29,47 @@ function parseCommandInput(text) {
   return { name: name ?? '', args }
 }
 
+const NUMBER = /^-?\d+(\.\d+)?$/
+
+// Check declared arguments and convert numbers. Returns the errors and the converted args.
 function validateArgs(command, args) {
   const errors = []
+  const converted = { ...args }
   for (const [name, schema] of Object.entries(command.args ?? {})) {
     const value = args[name]
-    if (schema.required && (value === undefined || value === '')) {
-      errors.push({ field: name, code: 'required' })
+    if (value === undefined || value === '') {
+      if (schema.required) errors.push({ field: name, code: 'required' })
       continue
     }
-    if (value !== undefined && schema.type === 'string' && typeof value !== 'string') {
+    if (schema.type === 'string' && typeof value !== 'string') {
       errors.push({ field: name, code: 'invalid_type' })
+      continue
+    }
+    if (schema.type === 'number') {
+      if (typeof value !== 'string' || !NUMBER.test(value)) {
+        errors.push({ field: name, code: 'invalid_type' })
+        continue
+      }
+      const number = Number(value)
+      if (schema.min !== undefined && number < schema.min) {
+        errors.push({ field: name, code: 'too_small' })
+        continue
+      }
+      if (schema.max !== undefined && number > schema.max) {
+        errors.push({ field: name, code: 'too_large' })
+        continue
+      }
+      converted[name] = number
+    }
+    if (schema.enum && !schema.enum.includes(converted[name])) {
+      errors.push({ field: name, code: 'not_allowed' })
+      continue
+    }
+    if (schema.pattern && !new RegExp(schema.pattern).test(String(value))) {
+      errors.push({ field: name, code: 'invalid_format' })
     }
   }
-  return errors
+  return { errors, args: converted }
 }
 
 function hasPermissions(actor, requiredPermissions) {
@@ -140,6 +168,7 @@ async function loadModulesFromDirectory(robot, directory = './modules', baseUrl)
 
 const CONFIRMATION_YES = new Set(['yes', 'y'])
 const CONFIRMATION_NO = new Set(['no', 'n'])
+const DEFAULT_CONFIRMATION_TTL_MS = 5 * 60 * 1000
 
 export class ListenerRegistry {
   #listeners = []
@@ -202,14 +231,37 @@ export class Robot {
   #adapters = new AdapterRegistry()
   #listeners = new ListenerRegistry()
   #middleware = []
-  #pendingConfirmations = new Map()
   #storage
   #logger
+  #now
+  #confirmationTtlMs
 
   constructor(config = {}) {
     this.config = config
     this.#storage = config.storage ?? createMemoryStore()
     this.#logger = createLogger(config.logger)
+    this.#now = config.now ?? (() => Date.now())
+    this.#confirmationTtlMs = config.confirmationTtlMs ?? DEFAULT_CONFIRMATION_TTL_MS
+  }
+
+  // Pending confirmations live in storage, one per actor and channel, and expire.
+  // A durable storage backend must be able to hold the original envelope.
+  async #pending(key) {
+    const entry = await this.#storage.get(`confirmation:${key}`)
+    if (!entry) return null
+    if (entry.expiresAt <= this.#now()) {
+      await this.#clearPending(key)
+      return null
+    }
+    return entry
+  }
+
+  async #setPending(key, entry) {
+    await this.#storage.set(`confirmation:${key}`, { ...entry, expiresAt: this.#now() + this.#confirmationTtlMs })
+  }
+
+  async #clearPending(key) {
+    await this.#storage.set(`confirmation:${key}`, null)
   }
 
   static async create({ adapters = [], directory = './modules', baseUrl } = {}) {
@@ -273,19 +325,35 @@ export class Robot {
     const key = pendingKey(envelope)
     const lowerText = envelope.text.trim().toLowerCase()
 
-    if (this.#pendingConfirmations.has(key)) {
-      if (envelope.confirmation?.approved) {
-        // Caller already resolved confirmation externally — clear the entry and execute.
-        this.#pendingConfirmations.delete(key)
-      } else if (CONFIRMATION_NO.has(lowerText)) {
-        this.#pendingConfirmations.delete(key)
+    const isYes = CONFIRMATION_YES.has(lowerText)
+    const isNo = CONFIRMATION_NO.has(lowerText)
+
+    if (envelope.confirmation?.approved) {
+      // Caller already resolved confirmation externally — clear the entry and execute.
+      await this.#clearPending(key)
+    } else if (isYes || isNo) {
+      // Only the person can confirm. A proposer (for example a language model turning
+      // chat into commands) must never be able to say yes on their behalf.
+      if (envelope.proposedBy) {
+        this.log('confirmation.rejected', { meta, actorId: envelope.actor?.id, channelId: envelope.channel?.id, proposedBy: envelope.proposedBy })
+        await adapter?.send(envelope, { text: 'Only you can confirm that. Reply "yes" or "no".' })
+        return { ok: false, error: { code: 'confirmation_not_allowed' }, meta }
+      }
+      const pending = await this.#pending(key)
+      if (!pending) {
+        await adapter?.send(envelope, { text: 'Nothing to confirm.' })
+        return { ok: false, error: { code: 'nothing_to_confirm' }, meta }
+      }
+      await this.#clearPending(key)
+      if (isNo) {
         await adapter?.send(envelope, { text: 'Cancelled.' })
         return { ok: false, error: { code: 'confirmation_cancelled' }, meta }
-      } else if (CONFIRMATION_YES.has(lowerText)) {
-        const pendingEnvelope = this.#pendingConfirmations.get(key)
-        this.#pendingConfirmations.delete(key)
-        return this.receive({ ...pendingEnvelope, confirmation: { approved: true }, correlationId })
       }
+      return this.receive({ ...pending.envelope, confirmation: { approved: true, prepared: pending.prepared }, correlationId })
+    } else {
+      // Anything else replaces whatever was waiting, so a later "yes" can't run a command
+      // the person has moved on from.
+      await this.#clearPending(key)
     }
 
     const parsed = parseCommandInput(envelope.text)
@@ -300,42 +368,61 @@ export class Robot {
 
     const { command, aliasUsed } = resolved
 
-    const validationErrors = validateArgs(command, parsed.args)
+    const { errors: validationErrors, args } = validateArgs(command, parsed.args)
     if (validationErrors.length > 0) {
       await adapter?.send(envelope, { text: `Invalid command arguments. ${validationErrors.map(error => `--${error.field} (${error.code})`).join(', ')}` })
       return { ok: false, error: { code: 'validation_failed', errors: validationErrors }, meta }
     }
 
+    const audit = { commandId: command.id, actorId: envelope.actor?.id, channelId: envelope.channel?.id, proposedBy: envelope.proposedBy ?? null, args }
+
     if (!hasPermissions(envelope.actor ?? {}, command.permissions ?? [])) {
-      this.log('command.denied', { meta, commandId: command.id, actorId: envelope.actor?.id })
+      this.log('command.denied', { meta, ...audit })
       await adapter?.send(envelope, { text: 'Permission denied.' })
       return { ok: false, error: { code: 'permission_denied' }, meta }
     }
 
+    // "required": always ask. "proposed": ask when someone other than the person (for
+    // example a model) proposed the command.
     const confirmMode = command.confirm?.mode ?? null
-    if (confirmMode === 'required' && !envelope.confirmation?.approved) {
-      this.#pendingConfirmations.set(key, envelope)
-      const message = command.confirm?.message ?? 'Are you sure? (yes/no)'
-      await adapter?.send(envelope, { text: message })
+    const needsConfirmation = confirmMode === 'required' || (confirmMode === 'proposed' && Boolean(envelope.proposedBy))
+    if (needsConfirmation && !envelope.confirmation?.approved) {
+      let message = command.confirm?.message
+      let prepared
+      // prepare() runs before asking. It can answer right away (the action isn't possible),
+      // or supply a specific question and state for the handler.
+      if (command.confirm?.prepare) {
+        const plan = await command.confirm.prepare({ args, envelope, robot: this, storage: this.#storage })
+        if (plan?.response) {
+          await adapter?.send(envelope, plan.response)
+          return { ok: false, error: { code: 'precondition_failed' }, response: plan.response, meta }
+        }
+        if (plan?.message) message = plan.message
+        prepared = plan?.state
+      }
+      if (typeof message === 'function') message = await message({ args, envelope })
+      await this.#setPending(key, { envelope, prepared })
+      this.log('confirmation.requested', { meta, ...audit })
+      await adapter?.send(envelope, { text: message ?? 'Are you sure? (yes/no)' })
       return { ok: false, error: { code: 'confirmation_required' }, confirmation: { commandId: command.id }, meta }
     }
 
     const context = {
       envelope,
       command,
-      args: parsed.args,
+      args,
       adapter,
       storage: this.#storage,
-      state: {},
+      state: envelope.confirmation?.prepared ? { prepared: envelope.confirmation.prepared } : {},
       robot: this,
       meta
     }
 
-    this.log('command.started', { meta, commandId: command.id, actorId: envelope.actor?.id })
+    this.log('command.started', { meta, ...audit })
 
     const response = await runMiddleware(this.#middleware, context, () => command.handler(context))
 
-    this.log('command.completed', { meta, commandId: command.id, actorId: envelope.actor?.id })
+    this.log('command.completed', { meta, ...audit })
 
     await adapter?.send(envelope, response)
 
